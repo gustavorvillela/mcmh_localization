@@ -121,7 +121,8 @@ def main():
 
     # AMCL modes
     _timed("kld_sampling_amcl", lambda: pu.kld_sampling_amcl(
-        particles, weights, kld_bin_xy, kld_bin_theta, kld_eps, kld_z, 50, 5))
+        particles, weights, kld_bin_xy, kld_bin_theta, kld_eps, kld_z, 50, 5,
+        particles[:10].copy(), 0.1))
     _timed("generate_valid_particles", lambda: pu.generate_valid_particles(
         2 * N, map_data, resolution, origin_np[0], origin_np[1], width, height))
 

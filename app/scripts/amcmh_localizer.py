@@ -69,6 +69,14 @@ class AMCMHLocalizer:
             self.kld_n_max = self.num_particles
             self.kld_z = rospy.get_param('kld_z', 2)
 
+        # All modes (sync_callback and the 3MCL lidar_callback): resample when
+        # Neff < N/2 OR when the robot moved update_min_d / turned update_min_a
+        # since the last resample (ROS amcl's motion criterion).
+        self.resample_on_motion = rospy.get_param('resample_on_motion', True)
+        self.update_min_d = rospy.get_param('update_min_d', 0.2)          # meters
+        self.update_min_a = rospy.get_param('update_min_a', np.pi / 6.0)  # radians
+        self.last_resample_odom = None  # odom pose at the last resample
+
         self.initial_pose = None  # Will store the initial pose [x, y, theta]
         self.initial_cov = np.diag([0.05, 0.05, 0.1])  # Initial covariance (x, y in meters, theta in rad)
         self.initialized = rospy.get_param('initialized', False)  # control flag
@@ -385,7 +393,7 @@ class AMCMHLocalizer:
         self.w_slow += self.alpha_slow *(w_avg - self.w_slow)
         self.w_fast += self.alpha_fast *(w_avg - self.w_fast)
         #print(f"[DEBUG] w_slow: {self.w_slow:.6f} | w_fast: {self.w_fast:.6f} | w_avg: {w_avg:.6f} | w_max: {np.max(weights):.6f} | w_min: {np.min(weights):.6f}")
-
+        rospy.loginfo(f"AMCL Slow Weight: {self.w_slow:.6f} | AMCL Fast Weight: {self.w_fast:.6f} | Random Particle Injection Ratio: {max(0.0, 1.0 - self.w_fast / (self.w_slow + 1e-12)):.6f}")
         #self.weights = weights/np.sum(weights)
 
 
@@ -417,7 +425,9 @@ class AMCMHLocalizer:
         if self.use_adaptive:
         
             self.update_acml_weights(self.meta_weights)
-        
+            # Use THIS cycle's meta weights for Neff and KLD resampling (was the previous cycle's)
+            self.weights = self.meta_weights/np.sum(self.meta_weights)
+
         else:
             
             self.weights = self.meta_weights/np.sum(self.meta_weights)  # Normalize meta weights to get the final weights for this scan, so that the MH step in the next odometry update uses the updated meta distribution that incorporates the path history up to this point.
@@ -452,13 +462,20 @@ class AMCMHLocalizer:
         #print(f"[DEBUG] Effective sample size (Neff): {Neff:.2f} | Threshold: {self.num_particles / 2.0:.2f}")
         self.Neff_pub.publish(Float64(Neff/self.num_particles))
 
-        if Neff < self.num_particles / 2.0 or self.last_odom is None:
+        do_resample = Neff < self.num_particles / 2.0 or self.last_odom is None
+        if self.resample_on_motion and self.amcl_moved_enough():
+            do_resample = True
+
+        if do_resample:
             if self.use_adaptive:
                 self.resample_amcl_kld()
 
             else:
                 self.resample_lvr()
-        
+
+            if self.last_odom is not None:
+                self.last_resample_odom = self.last_odom.copy()  # motion is measured from the last resample
+
         self.particles_prev = self.particles.copy()  # Update previous particles for the next iteration
         #print(f"[DEBUG] Updated particles prev")
 
@@ -623,6 +640,16 @@ class AMCMHLocalizer:
         self.last_odom = current_odom
 
 
+    def amcl_moved_enough(self):
+        """True if odometry (self.last_odom) moved >= update_min_d or turned
+        >= update_min_a since the last resample. Always True before the first one."""
+        ref = self.last_resample_odom
+        if ref is None or self.last_odom is None:
+            return True
+        d = np.hypot(self.last_odom[0] - ref[0], self.last_odom[1] - ref[1])
+        a = abs(normalize_angle(self.last_odom[2] - ref[2]))
+        return d >= self.update_min_d or a >= self.update_min_a
+
     def compute_motion(self, odom1, odom2):
         dx = odom2[0] - odom1[0]
         dy = odom2[1] - odom1[1]
@@ -783,67 +810,55 @@ class AMCMHLocalizer:
 
         p_random = max(0.0, 1.0 - ratio)
 
-        N_target = self.max_particles
-
-        N_random = int(p_random * N_target)
-
-        N_resampled_max = N_target - N_random
-
         N_prev = len(self.particles)
 
+        # self.weights arrive already normalized: both callers (sync_callback and
+        # lidar_callback) normalize them before calling this function.
+
         # ================================================================
-        # Normalize weights BEFORE KLD
+        # Random particle pool (uniform valid poses). The KLD sampler takes
+        # each draw from here with probability p_random, so the injected
+        # fraction is p_random of the FINAL set and random poses are binned.
         # ================================================================
 
-        weight_sum = np.sum(self.weights)
+        if p_random > 0.0:
 
-        if weight_sum <= 1e-12:
-            self.weights[:] = 1.0 / len(self.weights)
+            random_pool = np.ascontiguousarray(
+                generate_valid_particles(
+                    int(self.max_particles),
+                    self.map_data,
+                    self.resolution,
+                    self.origin_np[0],
+                    self.origin_np[1],
+                    self.width,
+                    self.height
+                ),
+                dtype=np.float32
+            )
+
         else:
-            self.weights /= weight_sum
+
+            random_pool = np.empty((0, 3), dtype=np.float32)
 
         # ================================================================
-        # Adaptive KLD resampling
+        # Adaptive KLD resampling (with injection inside the loop)
         # ================================================================
 
-        resampled_particles = kld_sampling_amcl(
-            self.particles,
-            self.weights,
-            self.kld_bin_size_xy,
-            self.kld_bin_size_theta,
-            self.kld_epsilon,
-            self.kld_z,
-            N_resampled_max,
-            self.min_particles
+        self.particles = np.ascontiguousarray(
+            kld_sampling_amcl(
+                np.ascontiguousarray(self.particles, dtype=np.float32),
+                np.ascontiguousarray(self.weights, dtype=np.float64),
+                self.kld_bin_size_xy,
+                self.kld_bin_size_theta,
+                self.kld_epsilon,
+                self.kld_z,
+                int(self.max_particles),
+                int(self.min_particles),
+                random_pool,
+                p_random
+            ),
+            dtype=np.float32
         )
-
-        # ================================================================
-        # Random particle injection
-        # ================================================================
-
-        if N_random > 0:
-
-            random_particles = generate_valid_particles(
-                N_random,
-                self.map_data,
-                self.resolution,
-                self.origin_np[0],
-                self.origin_np[1],
-                self.width,
-                self.height
-            )
-
-            self.particles = np.ascontiguousarray(
-                np.vstack((random_particles, resampled_particles)),
-                dtype=np.float32
-            )
-
-        else:
-
-            self.particles = np.ascontiguousarray(
-                resampled_particles,
-                dtype=np.float32
-            )
 
         # ================================================================
         # Reset weights uniformly
@@ -1008,20 +1023,29 @@ class AMCMHLocalizer:
         if self.use_mh:
             weights, self.particles, acc_rate = self.update_particles_mh(weights_pre, weights)
 
+        # Use THIS scan's weights for Neff and resampling (was the previous cycle's)
+        self.weights = weights / np.sum(weights)
+
         Neff = np.sum(self.weights)**2 / np.sum(self.weights**2)
         #print(f"[DEBUG] Effective sample size (Neff): {Neff:.2f} | Threshold: {self.num_particles / 2.0:.2f}")
         self.Neff_pub.publish(Float64(Neff/self.num_particles))
 
         # 4. RESAMPLE: This is where KLD might change the size for the NEXT frame
+        do_resample = Neff < self.num_particles / 2.0
+        if self.resample_on_motion and self.amcl_moved_enough():
+            do_resample = True
+
         if self.use_adaptive:
             self.update_acml_weights(weights)
-            if Neff < self.num_particles / 2.0:
+            if do_resample:
                 self.resample_amcl_kld()
                 self.num_particles = len(self.particles)
         else:
-            self.weights = weights
-            if Neff < self.num_particles / 2.0:
+            if do_resample:
                 self.resample_lvr()
+
+        if do_resample and self.last_odom is not None:
+            self.last_resample_odom = self.last_odom.copy()  # motion is measured from the last resample, whichever criterion fired
         #print(f"[DEBUG] Resampling took {time.time() - t:.4f} seconds")
 
         # 5. PUBLISH

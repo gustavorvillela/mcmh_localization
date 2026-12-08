@@ -645,45 +645,58 @@ def reinitialize_particles_numba(num_new, occupancy_map, res, origin_x, origin_y
 
 @njit(cache=True)
 def kld_sampling_amcl(particles, weights, bin_size_xy, bin_size_theta, epsilon, z,
-                      max_samples, min_particles):
+                      max_samples, min_particles, random_pool, w_diff):
 
     """
-    Adaptive KLD resampling for AMCL.
+    Adaptive KLD resampling for AMCL (as ROS amcl pf_update_resample).
 
     IMPORTANT:
     - weights MUST already be normalized
     - uses multinomial sampling (NOT systematic)
-    - KLD stopping criterion is evaluated DURING sampling
+    - each draw is, with probability w_diff, a uniform random valid pose taken
+      from random_pool instead of a resampled particle; random poses are binned
+      like any other, so they count towards the KLD bound
+    - KLD stopping criterion is evaluated after EVERY draw, clamped to
+      [min_particles, max_samples]
     """
 
     sampled_particles = np.empty((max_samples, 3), dtype=np.float32)
-    
+
     bins = set()
 
     count = 0
     required_samples = min_particles
 
     N = len(weights)
+    n_pool = random_pool.shape[0]
+    pool_idx = 0
 
     while count < min(required_samples, max_samples):
 
         # ============================================================
-        # Multinomial draw from weighted distribution
+        # Random injection (prob. w_diff) or multinomial draw
         # ============================================================
 
-        u = np.random.rand()
+        if w_diff > 0.0 and pool_idx < n_pool and np.random.rand() < w_diff:
 
-        cumulative = 0.0
-        idx = N - 1
+            p = random_pool[pool_idx]
+            pool_idx += 1
 
-        for i in range(N):
-            cumulative += weights[i]
+        else:
 
-            if u <= cumulative:
-                idx = i
-                break
+            u = np.random.rand()
 
-        p = particles[idx]
+            cumulative = 0.0
+            idx = N - 1
+
+            for i in range(N):
+                cumulative += weights[i]
+
+                if u <= cumulative:
+                    idx = i
+                    break
+
+            p = particles[idx]
 
         # ============================================================
         # Wrap theta before binning
@@ -718,34 +731,31 @@ def kld_sampling_amcl(particles, weights, bin_size_xy, bin_size_theta, epsilon, 
         # ============================================================
 
         if bin_id not in bins:
-
             bins.add(bin_id)
 
-            k = len(bins)
+        k = len(bins)
 
-            # ========================================================
-            # KLD stopping rule
-            # ========================================================
+        # ============================================================
+        # KLD stopping rule (re-evaluated on every draw, as in amcl)
+        # ============================================================
 
-            if k > 1 and count >= min_particles:
+        if k > 1:
 
-                # Wilson-Hilferty approximation
-                chi2 = (k - 1) * (
-                    1.0
-                    - 2.0 / (9.0 * (k - 1))
-                    + np.sqrt(2.0 / (9.0 * (k - 1))) * z
-                ) ** 3
+            # Wilson-Hilferty approximation
+            chi2 = (k - 1) * (
+                1.0
+                - 2.0 / (9.0 * (k - 1))
+                + np.sqrt(2.0 / (9.0 * (k - 1))) * z
+            ) ** 3
 
-                required_samples = int(np.ceil(
-                    chi2 / (2.0 * epsilon)
-                ))
-                #print("[DEBUG] KLD sampling: k =", k, "required_samples =", required_samples)
+            required_samples = int(np.ceil(
+                chi2 / (2.0 * epsilon)
+            ))
+            #print("[DEBUG] KLD sampling: k =", k, "required_samples =", required_samples)
 
-                #if required_samples < min_particles:
-                #    required_samples = min_particles
-
-                #elif required_samples > max_samples:
-                #    required_samples = max_samples
+            # Clamp to [min_particles, max_samples] (max is applied by the loop condition)
+            if required_samples < min_particles:
+                required_samples = min_particles
 
     #print("[DEBUG] Occupied bins =", len(bins))
 
