@@ -12,7 +12,7 @@
   "customizations": {
     "vscode": {
       "extensions": [
-        "ms-iot.vscode-ros",
+        "ranch-hand-robotics.rde-pack",
         "ms-vscode.cpptools",
         "ms-python.python",
         "ms-python.vscode-pylance",
