@@ -46,26 +46,29 @@ alpha8: 0.0412   # additional noise for small backward movement - 0.01
 # KLD Resampling parameters
 #=======================================
 
-kld_epsilon: 0.05
+kld_epsilon: 0.1
 kld_z: 2.326  # 99% confidence interval
 kld_bin_size_xy: 0.2  # 8 cm
 kld_bin_size_theta: 0.17  # 22 angle in radians
 #kld_delta: 0.9
-#min_particles: 2
-max_particles: 500
+min_particles: 5
+#max_particles: 3000
 
 
 #=======================================
 # AMCL parameters
 #=======================================
 
-alpha_slow: 0.01 # slow learning rate
+alpha_slow: 0.0005 # slow learning rate
 alpha_fast: 0.1  # fast learning rate
 
-# All modes (incl. 3MCL): resample when Neff < N/2 OR on motion
-resample_on_motion: True
-update_min_d: 0.2       # meters moved since last resample
-update_min_a: 0.25236    # radians turned since last resample (pi/6)
+# Resampling rule, shared by ALL modes: Neff < N/2 only (no motion criterion).
+# 3MCL depends on this: once its MH chain keeps the set healthy, Neff stays high
+# and resampling stops on its own. Set True to also resample when the robot
+# moved update_min_d / turned update_min_a since the last resample.
+resample_on_motion: False
+update_min_d: 0.3       # meters moved since last resample
+update_min_a: 0.35236    # radians turned since last resample (pi/6)
 
 
 

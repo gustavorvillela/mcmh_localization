@@ -5,12 +5,16 @@
 #   ./run_particle_sweep.sh
 #   ./run_particle_sweep.sh L_rest.bag    # to run only that bag
 
-MODES=("3MCL")   # Can adjust as desired
-PARTICLE_COUNTS=(5 10 50 500 1000 2000 3000)  # particle counts to test
+MODES=("AMCL")   # Can adjust as desired
+PARTICLE_COUNTS=(5 10)  # particle counts to test
 SCENARIOS=("M")  # C=Conservative, M=Medium, A=Aggressive
 RESULTS_DIR="$(rospack find mcmh_localization)/results"
 DEFAULT_BAG_DIR="$(rospack find mcmh_localization)/bags"
 PARAMS_DIR="$(rospack find mcmh_localization)/params"
+# Optional: force one param file for every mode/scenario (name in params/ or a path).
+# Leave empty to pick automatically from mode + scenario. Can also be set from the shell:
+#   PARAM_FILE_OVERRIDE=my_params.yaml ./run_particle_sweep.sh
+PARAM_FILE_OVERRIDE="${PARAM_FILE_OVERRIDE:-}"
 REPEATS=50   # number of repeats per configuration
 CLEAR=0   # Clean the results dir?
 MODEL="turtlebot3_${TURTLEBOT3_MODEL:-waffle}"  # TurtleBot3 model (waffle or burger)
@@ -48,6 +52,20 @@ mode_param_file() {
     local MODE_LC
     local CANDIDATE
 
+    if [ -n "$PARAM_FILE_OVERRIDE" ]; then
+        if test -f "$PARAM_FILE_OVERRIDE"; then
+            echo "$PARAM_FILE_OVERRIDE"
+        elif test -f "$PARAMS_DIR/$PARAM_FILE_OVERRIDE"; then
+            echo "$PARAMS_DIR/$PARAM_FILE_OVERRIDE"
+        elif test -f "$PARAMS_DIR/$PARAM_FILE_OVERRIDE.yaml"; then
+            echo "$PARAMS_DIR/$PARAM_FILE_OVERRIDE.yaml"
+        else
+            echo "Error: PARAM_FILE_OVERRIDE '$PARAM_FILE_OVERRIDE' not found (also tried $PARAMS_DIR/)." >&2
+            exit 1
+        fi
+        return
+    fi
+
     PROFILE="$(scenario_profile "$SCENARIO")"
     MODE_LC="$(printf '%s' "$MODE" | tr '[:upper:]' '[:lower:]')"
     CANDIDATE="$PARAMS_DIR/${MODE_LC}_${PROFILE}.yaml"
@@ -70,6 +88,39 @@ for SCENARIO in "${SCENARIOS[@]}"; do
     mkdir -p "$RESULTS_DIR/$SCENARIO/plots"
 done
 
+# roslaunch output of each run goes here instead of the terminal
+LOG_DIR="$RESULTS_DIR/logs"
+mkdir -p "$LOG_DIR"
+
+RUN_TIMEOUT=100   # seconds before a run is killed
+STATUS_DRAWN=0
+RUN_IDX=0
+HUNG_RUNS=0
+
+# Draws a 2-line status (header + progress bar), overwriting the previous one.
+#   $1 = header text, $2 = extra info shown after the bar
+draw_status() {
+    local cols width filled pct header bar empty
+    cols=$(tput cols 2>/dev/null || echo 120)
+    width=40
+    filled=$(( RUN_IDX * width / TOTAL_RUNS ))
+    pct=$(( RUN_IDX * 100 / TOTAL_RUNS ))
+    bar=$(printf '%*s' "$filled" '' | tr ' ' '#')
+    empty=$(printf '%*s' "$((width - filled))" '' | tr ' ' '-')
+    header="${1:0:$((cols - 1))}"   # truncate so the line never wraps
+    [ "$STATUS_DRAWN" -eq 1 ] && printf '\033[1A'   # go back up to the header line
+    printf '\r\033[2K%s\n\033[2K[%s%s] %3d%% (%d/%d) | %s' \
+        "$header" "$bar" "$empty" "$pct" "$RUN_IDX" "$TOTAL_RUNS" "$2"
+    STATUS_DRAWN=1
+}
+
+# Finish the status block so normal prints don't overwrite it
+end_status() {
+    [ "$STATUS_DRAWN" -eq 1 ] && printf '\n'
+    STATUS_DRAWN=0
+}
+trap 'end_status; exit 130' INT TERM
+
 export ROS_MASTER_URI=http://localhost:11311
 export ROS_HOSTNAME=localhost
 ############################################
@@ -77,7 +128,7 @@ export ROS_HOSTNAME=localhost
 ############################################
 if ! pgrep -f roscore > /dev/null; then
     echo "Starting roscore..."
-    roscore &
+    roscore > "$LOG_DIR/roscore.log" 2>&1 &
     ROSCORE_PID=$!
 fi
 
@@ -87,7 +138,8 @@ until rostopic list >/dev/null 2>&1; do
 done
 echo "roscore is ready!"
 
-python3 app/scripts/warmup_numba.py
+echo "Warming up numba..."
+python3 app/scripts/warmup_numba.py > "$LOG_DIR/warmup_numba.log" 2>&1
 
 # Determine source of bags
 if [ $# -eq 0 ]; then
@@ -115,19 +167,21 @@ else
     fi
 fi
 
+TOTAL_RUNS=$(( ${#SCENARIOS[@]} * ${#BAGS[@]} * ${#MODES[@]} * ${#PARTICLE_COUNTS[@]} * REPEATS ))
+echo "Results: $RESULTS_DIR | roslaunch logs: $LOG_DIR"
+echo
+
 # Main loop: for each C/M/A scenario, bag, mode and particle count
 for SCENARIO in "${SCENARIOS[@]}"; do
     SCENARIO_RESULTS_DIR="$RESULTS_DIR/$SCENARIO"
-    echo "=== Scenario $SCENARIO | results: $SCENARIO_RESULTS_DIR ==="
 
     for BAG in "${BAGS[@]}"; do
         BAG_NAME=$(basename "$BAG" .bag)
         for MODE in "${MODES[@]}"; do
-            PARAM_FILE="$(mode_param_file "$MODE" "$SCENARIO")"
+            PARAM_FILE="$(mode_param_file "$MODE" "$SCENARIO")" || { end_status; exit 1; }
             for PCOUNT in "${PARTICLE_COUNTS[@]}"; do
                 for ((i=1; i<=REPEATS; i++)); do
-                    echo "=== Running scenario $SCENARIO | $MODE with $BAG ($PCOUNT particles, run $i/$REPEATS) ==="
-                    echo "Params: $PARAM_FILE"
+                    HEADER="=== Running scenario $SCENARIO | $MODE with $BAG_NAME ($PCOUNT particles, run $i/$REPEATS) ==="
                     export BAG_FILE="$BAG"
                     RESULT_NAME="${BAG_NAME}_${MODE}_${PCOUNT}p_run${i}"
 
@@ -140,24 +194,33 @@ for SCENARIO in "${SCENARIOS[@]}"; do
                         init_particles:="$PCOUNT" \
                         max_particles:="$((PCOUNT * 2))" \
                         min_particles:="$((PCOUNT / 10))" \
-                        &
+                        > "$LOG_DIR/${SCENARIO}_${RESULT_NAME}.log" 2>&1 &
 
                     LAUNCH_PID=$!
-                    ( sleep 100 && kill "$LAUNCH_PID" 2>/dev/null ) & WATCHDOG_PID=$!
-                    wait "$LAUNCH_PID"
-                    kill "$WATCHDOG_PID" 2>/dev/null
+                    START=$SECONDS
+                    # Poll instead of a blocking wait so the status line can refresh
+                    while kill -0 "$LAUNCH_PID" 2>/dev/null; do
+                        ELAPSED=$(( SECONDS - START ))
+                        if [ "$ELAPSED" -ge "$RUN_TIMEOUT" ]; then
+                            kill "$LAUNCH_PID" 2>/dev/null
+                            HUNG_RUNS=$((HUNG_RUNS + 1))
+                            break
+                        fi
+                        draw_status "$HEADER" "run time ${ELAPSED}s/${RUN_TIMEOUT}s | timeouts: $HUNG_RUNS"
+                        sleep 1
+                    done
+                    wait "$LAUNCH_PID" 2>/dev/null
 
-                    if ps -p "$LAUNCH_PID" > /dev/null; then
-                        echo "Process hung, killing roslaunch (PID $LAUNCH_PID)"
-                        kill "$LAUNCH_PID"
-                    fi
-
+                    RUN_IDX=$((RUN_IDX + 1))
+                    draw_status "$HEADER" "cooldown... | timeouts: $HUNG_RUNS"
                     sleep 5
                 done
             done
         done
     done
 done
+end_status
+echo "Sweep finished: $RUN_IDX runs, $HUNG_RUNS timed out."
 
 
 ############################################

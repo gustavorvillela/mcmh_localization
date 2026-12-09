@@ -77,6 +77,10 @@ class AMCMHLocalizer:
         self.update_min_a = rospy.get_param('update_min_a', np.pi / 6.0)  # radians
         self.last_resample_odom = None  # odom pose at the last resample
 
+        # Adaptive modes: also inject random particles (p = 1 - w_fast/w_slow)
+        # on cycles where the resampling criterion above is NOT met.
+        self.inject_without_resample = rospy.get_param('inject_without_resample', True)
+
         self.initial_pose = None  # Will store the initial pose [x, y, theta]
         self.initial_cov = np.diag([0.05, 0.05, 0.1])  # Initial covariance (x, y in meters, theta in rad)
         self.initialized = rospy.get_param('initialized', False)  # control flag
@@ -127,8 +131,11 @@ class AMCMHLocalizer:
         if self.use_adaptive : # if AMCL
             self.min_particles = rospy.get_param('min_particles', self.num_particles/2)
             self.max_particles = rospy.get_param('max_particles', self.num_particles*2)
-            self.w_slow = 1/self.num_particles
-            self.w_fast = 1/self.num_particles
+            # AMCL recovery averages, kept in LOG space (log w_slow, log w_fast).
+            # None = not yet initialized; the first sensor update sets both to
+            # w_avg. Textbook Augmented MCL: they are never reset afterwards.
+            self.log_w_slow = None
+            self.log_w_fast = None
  
         # Load map
         
@@ -357,15 +364,19 @@ class AMCMHLocalizer:
 
         return weights
 
-    def calculate_unorm_weights(self, particles):
-
-        scores = compute_likelihoods(
+    def calculate_scores(self, particles):
+        """Per-beam MEAN log-likelihood of each particle for the current scan."""
+        return compute_likelihoods(
             self.scan_ranges, self.angles, particles,
             self.distance_map, self.resolution, self.origin_np,
             self.width, self.height,self.sigma_hit,
             self.z_hit, self.z_rand, self.max_range, self.step,
             self.z_short, self.z_max, self.lambda_short
         )
+
+    def calculate_unorm_weights(self, particles):
+
+        scores = self.calculate_scores(particles)
 
         return np.exp(scores)  # Subtract max for numerical stability, but do NOT normalize to sum to 1, as we want to keep the unnormalized weights for the meta distribution update in Meta-MH-MCL.
 
@@ -383,18 +394,42 @@ class AMCMHLocalizer:
         return weights_pre, weights_post
     
 
-    def update_acml_weights(self,weights):
+    def update_acml_weights(self, scores):
+        """Update the AMCL recovery averages w_slow / w_fast in LOG space.
 
-        #self.weights = weights/np.sum(weights)
+        `scores` are per-beam MEAN log-likelihoods (as returned by
+        compute_likelihoods). They are scaled back by the beam count to the
+        FULL scan log-likelihood (product over beams, as in ROS amcl), so the
+        recovery trigger is not flattened by the 1/B power. Particle weights
+        used for resampling are untouched; only the statistics change.
 
-        # Updates w_slow and w_fast
-        w_avg = np.sum(weights)/len(weights)  # mean of normalized weights
-        
-        self.w_slow += self.alpha_slow *(w_avg - self.w_slow)
-        self.w_fast += self.alpha_fast *(w_avg - self.w_fast)
-        #print(f"[DEBUG] w_slow: {self.w_slow:.6f} | w_fast: {self.w_fast:.6f} | w_avg: {w_avg:.6f} | w_max: {np.max(weights):.6f} | w_min: {np.min(weights):.6f}")
-        rospy.loginfo(f"AMCL Slow Weight: {self.w_slow:.6f} | AMCL Fast Weight: {self.w_fast:.6f} | Random Particle Injection Ratio: {max(0.0, 1.0 - self.w_fast / (self.w_slow + 1e-12)):.6f}")
-        #self.weights = weights/np.sum(weights)
+        Linear EMA  w <- (1-a) w + a w_avg  is done exactly in log space:
+            log w <- logaddexp(log(1-a) + log w, log(a) + log w_avg)
+        """
+        n_beams = max(1, len(range(0, len(self.scan_ranges), self.step)))
+        log_liks = np.asarray(scores, dtype=np.float64) * n_beams
+
+        # log of the mean (un-normalized) particle likelihood, via logsumexp
+        m = np.max(log_liks)
+        log_w_avg = m + np.log(np.mean(np.exp(log_liks - m)))
+
+        # Augmented MCL (Thrun et al. 2005, Table 8.3): plain running averages,
+        # never reset. The first update initializes both to w_avg (instead of 0)
+        # so the ratio starts at 1 rather than needing ~1/alpha_slow updates to
+        # warm up, during which injection would be suppressed.
+        if self.log_w_slow is None:
+            self.log_w_slow = log_w_avg
+        else:
+            self.log_w_slow = np.logaddexp(np.log1p(-self.alpha_slow) + self.log_w_slow,
+                                           np.log(self.alpha_slow) + log_w_avg)
+        if self.log_w_fast is None:
+            self.log_w_fast = log_w_avg
+        else:
+            self.log_w_fast = np.logaddexp(np.log1p(-self.alpha_fast) + self.log_w_fast,
+                                           np.log(self.alpha_fast) + log_w_avg)
+
+        rospy.loginfo(f"AMCL log w_slow: {self.log_w_slow:.3f} | log w_fast: {self.log_w_fast:.3f} | "
+                      f"log w_avg: {log_w_avg:.3f} | w_fast/w_slow: {self.amcl_ratio():.6f}")
 
 
     #======================================================================
@@ -422,15 +457,9 @@ class AMCMHLocalizer:
         # Final meta weights update
         # ==========================
         
-        if self.use_adaptive:
-        
-            self.update_acml_weights(self.meta_weights)
-            # Use THIS cycle's meta weights for Neff and KLD resampling (was the previous cycle's)
-            self.weights = self.meta_weights/np.sum(self.meta_weights)
-
-        else:
-            
-            self.weights = self.meta_weights/np.sum(self.meta_weights)  # Normalize meta weights to get the final weights for this scan, so that the MH step in the next odometry update uses the updated meta distribution that incorporates the path history up to this point.
+        # Use THIS cycle's meta weights for Neff and KLD resampling (was the previous cycle's).
+        # (AMCL w_slow/w_fast are updated further below, after the new scan is loaded.)
+        self.weights = self.meta_weights/np.sum(self.meta_weights)  # Normalize meta weights to get the final weights for this scan, so that the MH step in the next odometry update uses the updated meta distribution that incorporates the path history up to this point.
 
         max_w = np.max(self.meta_weights)
         degenerate = self.meta_weights < 1e-12 * max(max_w, 1e-300)
@@ -450,6 +479,12 @@ class AMCMHLocalizer:
         self.particles = np.column_stack((meta_xy, meta_theta)).astype(np.float32)  # Final meta particles for this scan
         #print(f"[DEBUG] Meta particles after incorporating path history (before scan update): {self.meta_particles}")
         self.update_scans(msg)
+
+        if self.use_adaptive:
+            # AMCL recovery statistics: fit of the meta particles to the NEW scan.
+            # (meta_weights are decayed sums over odom steps, not likelihoods,
+            # so they would not measure the scan fit.)
+            self.update_acml_weights(self.calculate_scores(self.particles))
 
         # =======================
         # Publish and resampling
@@ -472,6 +507,8 @@ class AMCMHLocalizer:
 
             else:
                 self.resample_lvr()
+        elif self.use_adaptive and self.inject_without_resample:
+            self.inject_random_particles()
 
             if self.last_odom is not None:
                 self.last_resample_odom = self.last_odom.copy()  # motion is measured from the last resample
@@ -800,15 +837,69 @@ class AMCMHLocalizer:
         self.particles = resampled_particles
 
 
+    def amcl_ratio(self):
+        """w_fast / w_slow computed from the log-space averages.
+        1.0 while they are uninitialized (=> no injection)."""
+        if self.log_w_slow is None or self.log_w_fast is None:
+            return 1.0
+        return float(np.exp(min(self.log_w_fast - self.log_w_slow, 50.0)))
+
+    def amcl_p_random(self):
+        """Random-injection probability max(0, 1 - w_fast/w_slow)."""
+        return max(0.0, 1.0 - self.amcl_ratio())
+
+    def inject_random_particles(self):
+        """AMCL recovery injection for cycles where the resampling criterion
+        is NOT met. With p_random = max(0, 1 - w_fast/w_slow), each particle is
+        replaced with probability p_random (Binomial count); the replaced ones
+        are the lowest-weight particles so the best hypotheses are preserved.
+        Set size is unchanged. Weights are recomputed from the scan by the caller."""
+
+        p_random = self.amcl_p_random()
+        if p_random <= 0.0:
+            return 0
+
+        N = len(self.particles)
+        n_random = int(np.random.binomial(N, p_random))
+        if n_random == 0:
+            return 0
+
+        random_particles = np.asarray(
+            generate_valid_particles(
+                n_random,
+                self.map_data,
+                self.resolution,
+                self.origin_np[0],
+                self.origin_np[1],
+                self.width,
+                self.height
+            ),
+            dtype=np.float32
+        )
+        n_random = len(random_particles)  # generator may return fewer if valid poses are scarce
+        if n_random == 0:
+            return 0
+
+        # Indices of the n_random lowest-weight particles
+        worst = np.argpartition(self.weights, n_random - 1)[:n_random] if n_random < N else np.arange(N)
+        self.particles = np.array(self.particles, dtype=np.float32, copy=True)
+        self.particles[worst] = random_particles
+
+        # Keep self.weights a valid distribution until the caller recomputes it
+        w = np.array(self.weights, dtype=np.float64, copy=True)
+        w[worst] = 1.0 / N
+        self.weights = w / np.sum(w)
+
+        return n_random
+
     def resample_amcl_kld(self):
 
         # ================================================================
         # AMCL random particle injection
         # ================================================================
 
-        ratio = self.w_fast / (self.w_slow + 1e-12)
-
-        p_random = max(0.0, 1.0 - ratio)
+        ratio = self.amcl_ratio()  # used by the debug print below
+        p_random = self.amcl_p_random()
 
         N_prev = len(self.particles)
 
@@ -1036,10 +1127,14 @@ class AMCMHLocalizer:
             do_resample = True
 
         if self.use_adaptive:
-            self.update_acml_weights(weights)
+            # weights are exp(per-beam mean log-lik) of the current particles
+            # (also after MH, which keeps each particle's likelihood)
+            self.update_acml_weights(np.log(np.maximum(np.asarray(weights, dtype=np.float64), 1e-300)))
             if do_resample:
                 self.resample_amcl_kld()
                 self.num_particles = len(self.particles)
+            elif self.inject_without_resample:
+                self.inject_random_particles()
         else:
             if do_resample:
                 self.resample_lvr()
