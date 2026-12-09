@@ -4,7 +4,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 from collections import defaultdict
 
-GT_X_OFFSET = float(os.environ.get("MCMH_GT_X_OFFSET", "0.7"))
+# GT is logged in the map frame by evaluate_localization.py. Only set this
+# to post-correct legacy results that were logged in the Gazebo world frame.
+GT_X_OFFSET = float(os.environ.get("MCMH_GT_X_OFFSET", "0.0"))
 
 def load_error_data(filepath):
     """Load temporal data and final RMSE from file"""

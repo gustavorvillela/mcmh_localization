@@ -2,7 +2,9 @@
 import os
 import numpy as np
 
-GT_X_OFFSET = float(os.environ.get("MCMH_GT_X_OFFSET", "0.7"))
+# GT is logged in the map frame by evaluate_localization.py. Only set this
+# to post-correct legacy results that were logged in the Gazebo world frame.
+GT_X_OFFSET = float(os.environ.get("MCMH_GT_X_OFFSET", "0.0"))
 
 RECALL_THRESHOLDS = {
     "T1": (0.25, np.deg2rad(2.0)),

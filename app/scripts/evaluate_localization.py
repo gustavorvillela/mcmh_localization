@@ -7,6 +7,8 @@ from std_msgs.msg import Float64
 import os
 from tf.transformations import euler_from_quaternion
 
+from gt_offset import detect_map_origin, find_robot_index, world_to_map
+
 class Evaluator:
     def __init__(self):
         self.est_topic = rospy.get_param("~est_topic", "/estimated_pose")
@@ -15,6 +17,8 @@ class Evaluator:
         self.robot_name = rospy.get_param("~robot_name", "turtlebot3_waffle")
         self.Neff = rospy.get_param("~effective_sample_size", "/effective_sample_size")
         self.Time_Cycle = rospy.get_param("~time_cycle", "/time_cycle")
+        # Optional manual override: [x, y, yaw] of the map origin in the Gazebo world
+        self.map_origin = rospy.get_param("~map_origin", None)
 
         result_param = rospy.get_param("~result_name", "eval")
         default_results_dir = os.path.abspath(
@@ -70,9 +74,10 @@ class Evaluator:
         est_y = est_pose.position.y
         est_yaw = self.get_yaw_from_pose(est_pose)
 
-        gt_x = self.gt_pose.position.x
-        gt_y = self.gt_pose.position.y
-        gt_yaw = self.get_yaw_from_pose(self.gt_pose)
+        # Ground truth expressed in the map frame (same frame as the estimate)
+        gt_x, gt_y, gt_yaw = world_to_map(
+            self.gt_pose.position.x, self.gt_pose.position.y,
+            self.get_yaw_from_pose(self.gt_pose), self.map_origin)
 
         mh_rate = self.mh_rate if self.mh_rate is not None else 0.0
         #print(f"Time: {timestamp:.2f}, Est: ({est_x:.2f}, {est_y:.2f}, {est_yaw:.2f}), "
@@ -85,9 +90,19 @@ class Evaluator:
         ))
 
     def gt_callback(self, msg):
-        if self.robot_name not in msg.name:
+        if self.map_origin is None:
+            world, origin = detect_map_origin(msg.name)
+            if origin is None:
+                rospy.logwarn(f"[Evaluator] Unknown world (models: {msg.name}); assuming map == Gazebo world. "
+                              "Set ~map_origin to override.")
+                origin = (0.0, 0.0, 0.0)
+            else:
+                rospy.loginfo(f"[Evaluator] Detected world '{world}', map origin in Gazebo world: {origin}")
+            self.map_origin = origin
+
+        idx = find_robot_index(msg.name, self.robot_name)
+        if idx is None:
             return
-        idx = msg.name.index(self.robot_name)
         self.gt_pose = msg.pose[idx]
 
     def mh_callback(self, msg):
