@@ -18,7 +18,7 @@
 #localization_mode: "MHMCL"  
 initialized: False
 use_sim_time: True
-init_particles: 100
+init_particles: 50
 headless: False  # If True, the node will not publish visualization markers for particles (useful for performance in large environments)
 
 
@@ -37,7 +37,7 @@ alpha3: 0.18  # translation noise due to translation - 0.28
 alpha4: 0.05  # translation noise due to rotation - 0.075
 
 # Additional noise parameters for the random walk step in 3MCL/Augmented-3MCL to encourage exploration and prevent particle deprivation, especially in the early stages of localization or when the robot is lost. Tune these based on your environment and robot's motion characteristics.
-alpha5: 0.1515  # additional noise for in-place rotation - 0.02
+alpha5: 0.1015  # additional noise for in-place rotation - 0.02
 alpha6: 0.0215  # additional noise for in-place translation - 0.04
 alpha7: 0.0412  # additional noise for small forward movement - 0.01
 alpha8: 0.0412   # additional noise for small backward movement - 0.01
@@ -46,21 +46,26 @@ alpha8: 0.0412   # additional noise for small backward movement - 0.01
 # KLD Resampling parameters
 #=======================================
 
-kld_epsilon: 0.1
-kld_z: 2.326  # 99% confidence interval
-kld_bin_size_xy: 0.2  # 8 cm
-kld_bin_size_theta: 0.17  # 22 angle in radians
+# Bins as in ROS amcl / Fox (2003): 0.5 m x 0.5 m x 10 deg. Small bins (esp. in
+# theta) make the number of occupied bins k grow with every draw, so the bound
+# keeps running ahead of the sample count -> jumps between min and max particles.
+# Required samples ~ (k-1)/(2*epsilon) * (...)^3: with epsilon 0.05 -> k=2: 66,
+# k=8: 186, k=32: 523 (ROS default epsilon 0.01 is ~5x more particles).
+kld_epsilon: 0.05
+kld_z: 2.326  # upper 1% quantile of N(0,1) (99% confidence)
+kld_bin_size_xy: 0.6  # 50 cm
+kld_bin_size_theta: 0.21745  # 10 deg in radians
 #kld_delta: 0.9
 min_particles: 5
-#max_particles: 3000
+max_particles: 1000
 
 
 #=======================================
 # AMCL parameters
 #=======================================
 
-alpha_slow: 0.0005 # slow learning rate
-alpha_fast: 0.1  # fast learning rate
+alpha_slow: 0.015 # slow learning rate
+alpha_fast: 0.4  # fast learning rate
 
 # Resampling rule, shared by ALL modes: Neff < N/2 only (no motion criterion).
 # 3MCL depends on this: once its MH chain keeps the set healthy, Neff stays high
@@ -84,3 +89,11 @@ z_hit: 0.9     # 0.95
 z_rand: 0.1      # 0.05
 max_range: 8.0    # 8.0
 step: 5          #1
+
+# LiDAR mounting pose in the robot base frame. Read from TF (base_frame -> scan
+# frame) on the first scan; these values are used only if that lookup fails.
+# TurtleBot3 waffle / waffle_pi: x = -0.064 | burger: x = -0.032
+base_frame: base_footprint
+laser_x: -0.064
+laser_y: 0.0
+laser_yaw: 0.0

@@ -5,7 +5,7 @@ import tf2_ros
 from geometry_msgs.msg import TransformStamped
 from tf.transformations import euler_from_quaternion, quaternion_from_euler
 
-from gt_offset import detect_map_origin, find_robot_index, world_to_map
+from gt_offset import resolve_map_origin, find_robot_index, world_to_map
 
 
 class GroundTruthTF:
@@ -30,14 +30,7 @@ class GroundTruthTF:
 
     def callback(self, msg):
         if self.map_origin is None:
-            world, origin = detect_map_origin(msg.name)
-            if origin is None:
-                rospy.logwarn_once(f"[GT TF] Unknown world (models: {msg.name}); assuming map == Gazebo world. "
-                                   "Set ~map_origin to override.")
-                origin = (0.0, 0.0, 0.0)
-            else:
-                rospy.loginfo(f"[GT TF] Detected world '{world}', map origin in Gazebo world: {origin}")
-            self.map_origin = origin
+            self.map_origin = resolve_map_origin(msg.name, "GT TF")
 
         i = find_robot_index(msg.name, self.robot_name)
         if i is None:

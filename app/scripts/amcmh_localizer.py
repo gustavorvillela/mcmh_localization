@@ -95,6 +95,14 @@ class AMCMHLocalizer:
         self.step = rospy.get_param('step', 1)  # Use every 'step' LiDAR measurements to speed up
         self.headless = rospy.get_param('headless', False)  # If True, do not publish markers for visualization
 
+        # LiDAR mounting pose in the robot base frame. Read from TF (base_frame ->
+        # scan frame) on the first scan; these params are only the fallback.
+        self.base_frame = rospy.get_param('base_frame', 'base_footprint')
+        self.laser_x = float(rospy.get_param('laser_x', 0.0))
+        self.laser_y = float(rospy.get_param('laser_y', 0.0))
+        self.laser_yaw = float(rospy.get_param('laser_yaw', 0.0))
+        self.laser_offset_resolved = False
+
         if self.meta : # if 3MCL
             self.meta_lambda = rospy.get_param("meta_lambda", 0.85)
 
@@ -351,15 +359,8 @@ class AMCMHLocalizer:
 
     def calculate_weights(self, particles):
 
-        scores = compute_likelihoods(
-            self.scan_ranges, self.angles, particles,
-            self.distance_map, self.resolution, self.origin_np,
-            self.width, self.height,self.sigma_hit,
-            self.z_hit, self.z_rand, self.max_range, self.step,
-            self.z_short, self.z_max, self.lambda_short
-        )
+        scores = self.calculate_scores(particles)
 
-        
         weights = self.convert_scores(scores)
 
         return weights
@@ -371,7 +372,8 @@ class AMCMHLocalizer:
             self.distance_map, self.resolution, self.origin_np,
             self.width, self.height,self.sigma_hit,
             self.z_hit, self.z_rand, self.max_range, self.step,
-            self.z_short, self.z_max, self.lambda_short
+            self.z_short, self.z_max, self.lambda_short,
+            self.laser_x, self.laser_y, self.laser_yaw
         )
 
     def calculate_unorm_weights(self, particles):
@@ -398,16 +400,18 @@ class AMCMHLocalizer:
         """Update the AMCL recovery averages w_slow / w_fast in LOG space.
 
         `scores` are per-beam MEAN log-likelihoods (as returned by
-        compute_likelihoods). They are scaled back by the beam count to the
-        FULL scan log-likelihood (product over beams, as in ROS amcl), so the
-        recovery trigger is not flattened by the 1/B power. Particle weights
-        used for resampling are untouched; only the statistics change.
+        compute_likelihoods), so each particle's w is the geometric mean of
+        its beam likelihoods: a per-beam scale, like ROS amcl's statistic (a sum
+        of pz^3 over beams, not a product). Do NOT scale them back to the full
+        scan log-likelihood (x n_beams): w_avg then swings by orders of magnitude
+        with scan content alone (visible walls, max-range beams), a single
+        well-fitting scan inflates w_slow for ~1/alpha_slow updates, and the
+        ratio stays < 1 while tracking is good -> runaway random injection.
 
         Linear EMA  w <- (1-a) w + a w_avg  is done exactly in log space:
             log w <- logaddexp(log(1-a) + log w, log(a) + log w_avg)
         """
-        n_beams = max(1, len(range(0, len(self.scan_ranges), self.step)))
-        log_liks = np.asarray(scores, dtype=np.float64) * n_beams
+        log_liks = np.asarray(scores, dtype=np.float64)
 
         # log of the mean (un-normalized) particle likelihood, via logsumexp
         m = np.max(log_liks)
@@ -497,7 +501,7 @@ class AMCMHLocalizer:
         #print(f"[DEBUG] Effective sample size (Neff): {Neff:.2f} | Threshold: {self.num_particles / 2.0:.2f}")
         self.Neff_pub.publish(Float64(Neff/self.num_particles))
 
-        do_resample = Neff < self.num_particles / 2.0 or self.last_odom is None
+        do_resample = Neff < self.num_particles / 1.0 or self.last_odom is None
         if self.resample_on_motion and self.amcl_moved_enough():
             do_resample = True
 
@@ -536,7 +540,34 @@ class AMCMHLocalizer:
 
         self.Time_cycle.publish(Float64(end - start))
 
+    def resolve_laser_offset(self, scan_frame):
+        """Look up the (static) pose of the scan frame in the robot base frame
+        once. Falls back to the laser_x/laser_y/laser_yaw params if TF fails."""
+        self.laser_offset_resolved = True
+        if not scan_frame or scan_frame == self.base_frame:
+            rospy.loginfo(f"LiDAR offset: scan frame is the base frame, using params "
+                          f"({self.laser_x:.3f}, {self.laser_y:.3f}, {self.laser_yaw:.3f})")
+            return
+        try:
+            tr = self.tf_buffer.lookup_transform(self.base_frame, scan_frame,
+                                                 rospy.Time(0), rospy.Duration(2.0))
+            t = tr.transform.translation
+            q = tr.transform.rotation
+            self.laser_x = float(t.x)
+            self.laser_y = float(t.y)
+            self.laser_yaw = float(np.arctan2(2.0 * (q.w * q.z + q.x * q.y),
+                                              1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
+            rospy.loginfo(f"LiDAR offset from TF {self.base_frame}->{scan_frame}: "
+                          f"x={self.laser_x:.3f} y={self.laser_y:.3f} yaw={self.laser_yaw:.3f}")
+        except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
+                tf2_ros.ExtrapolationException) as e:
+            rospy.logwarn(f"LiDAR offset: TF {self.base_frame}->{scan_frame} unavailable ({e}); "
+                          f"using params x={self.laser_x:.3f} y={self.laser_y:.3f} yaw={self.laser_yaw:.3f}")
+
     def update_scans(self,scan):
+
+        if not self.laser_offset_resolved:
+            self.resolve_laser_offset(scan.header.frame_id)
 
         self.scan_ranges = np.array(scan.ranges, dtype=np.float32)
         self.angles = self.get_lidar_angles(scan)

@@ -3,6 +3,9 @@ import rospy
 from gazebo_msgs.msg import ModelStates
 from nav_msgs.msg import Path
 from geometry_msgs.msg import PoseStamped
+from tf.transformations import euler_from_quaternion, quaternion_from_euler
+
+from gt_offset import resolve_map_origin, find_robot_index, world_to_map
 
 
 class GroundTruthPath:
@@ -13,6 +16,8 @@ class GroundTruthPath:
         self.robot_name = rospy.get_param("~robot_name", "turtlebot3_waffle")
         self.frame_id = rospy.get_param("~frame_id", "map")
         self.max_path_length = rospy.get_param("~max_path_length", 2000)
+        # Optional manual override: [x, y, yaw] of the map origin in the Gazebo world
+        self.map_origin = rospy.get_param("~map_origin", None)
 
         # Publisher
         self.path_pub = rospy.Publisher("/ground_truth/path", Path, queue_size=10)
@@ -30,14 +35,14 @@ class GroundTruthPath:
 
 
     def callback(self, msg):
-        if self.robot_name not in msg.name:
+        if self.map_origin is None:
+            self.map_origin = resolve_map_origin(msg.name, "GT PATH")
+
+        i = find_robot_index(msg.name, self.robot_name)
+        if i is None:
             return
 
-        i = msg.name.index(self.robot_name)
-         
         pose = msg.pose[i]
-        now = rospy.Time.now()
-
         now = rospy.Time.now()
 
         if (now - self.last_update_time) < self.publish_period:
@@ -50,9 +55,18 @@ class GroundTruthPath:
         pose_stamped.header.stamp = now
         pose_stamped.header.frame_id = self.frame_id
 
-        pose_stamped.pose.position.x = pose.position.x + 0.7
-        pose_stamped.pose.position.y = pose.position.y
+        q = pose.orientation
+        _, _, yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+        x, y, yaw = world_to_map(pose.position.x, pose.position.y, yaw, self.map_origin)
+        qx, qy, qz, qw = quaternion_from_euler(0.0, 0.0, yaw)
+
+        pose_stamped.pose.position.x = x
+        pose_stamped.pose.position.y = y
         pose_stamped.pose.position.z = pose.position.z
+        pose_stamped.pose.orientation.x = qx
+        pose_stamped.pose.orientation.y = qy
+        pose_stamped.pose.orientation.z = qz
+        pose_stamped.pose.orientation.w = qw
 
         # Append to path
         self.path.header.stamp = now

@@ -92,7 +92,8 @@ def main():
     _timed("compute_likelihoods", lambda: pu.compute_likelihoods(
         scan, angles, particles, distance_map, resolution, origin_np,
         width, height, sigma_hit, z_hit, z_rand, max_range,
-        step, z_short, z_max, lambda_short))
+        step, z_short, z_max, lambda_short,
+        -0.064, 0.0, 0.0))  # laser_x, laser_y, laser_yaw (floats, as the localizer passes)
 
     _timed("mh_resampling", lambda: pu.mh_resampling(
         particles, particles.copy(), weights, weights))

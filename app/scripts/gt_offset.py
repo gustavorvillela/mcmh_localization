@@ -12,7 +12,7 @@ import math
 # pose (x, y, yaw) of the map origin expressed in the Gazebo world frame.
 MAP_ORIGINS = {
     "turtlebot3_plaza": (-0.7, 0.0, 0.0),  # stage_bin / stage_4 worlds
-    "turtlebot3_house": (-0.7, 0.0, 0.0),  # house world
+    "turtlebot3_house": (0.0, 0.0, 0.0),  # house world
     "ros_symbol":       (0.0, 0.0, 0.0),   # turtlebot3_world
 }
 
@@ -25,6 +25,18 @@ def detect_map_origin(model_names):
         if signature in model_names:
             return signature, origin
     return None, None
+
+
+def resolve_map_origin(model_names, tag="GT"):
+    """detect_map_origin with logging; falls back to the identity for unknown worlds."""
+    import rospy
+    world, origin = detect_map_origin(model_names)
+    if origin is None:
+        rospy.logwarn(f"[{tag}] Unknown world (models: {model_names}); assuming map == Gazebo world. "
+                      "Set ~map_origin to override.")
+        return (0.0, 0.0, 0.0)
+    rospy.loginfo(f"[{tag}] Detected world '{world}', map origin in Gazebo world: {origin}")
+    return origin
 
 
 def find_robot_index(model_names, preferred=None):

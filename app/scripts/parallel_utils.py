@@ -86,7 +86,11 @@ def normalize_angle_array(angles, mean_angle):
 def compute_likelihoods(scan_ranges, angles, particles, distance_map,
                         map_resolution, map_origin, width, height,
                         sigma_hit=0.35, z_hit=0.9, z_rand=0.1, max_range=10, step=1,
-                        z_short=0.05, z_max=0.05, lambda_short=0.1):
+                        z_short=0.05, z_max=0.05, lambda_short=0.1,
+                        laser_x=0.0, laser_y=0.0, laser_yaw=0.0):
+    # particles are robot base poses (base_footprint). laser_x/y/yaw is the
+    # pose of the scan frame in that base frame: beams start at the sensor,
+    # not at the robot centre (TurtleBot3 waffle: base_scan at x = -0.064 m).
 
     N = particles.shape[0]
     scores = np.zeros(N, dtype=np.float32)
@@ -105,10 +109,16 @@ def compute_likelihoods(scan_ranges, angles, particles, distance_map,
     for i in prange(N):
         x, y, theta = particles[i]
 
-        cos_table = np.cos(theta + angles)
-        sin_table = np.sin(theta + angles)
+        # Sensor pose in the map for this particle
+        c_t = np.cos(theta)
+        s_t = np.sin(theta)
+        sx = x + c_t * laser_x - s_t * laser_y
+        sy = y + s_t * laser_x + c_t * laser_y
 
-        # Robot body cell
+        cos_table = np.cos(theta + laser_yaw + angles)
+        sin_table = np.sin(theta + laser_yaw + angles)
+
+        # Robot body cell (collision check stays on the robot base, not the sensor)
         mx_r = int((x - map_origin[0]) / map_resolution)
         my_r = int((y - map_origin[1]) / map_resolution)
 
@@ -136,8 +146,8 @@ def compute_likelihoods(scan_ranges, angles, particles, distance_map,
                 log_score += rand_logp
                 continue
 
-            lx = x + r * cos_table[j]
-            ly = y + r * sin_table[j]
+            lx = sx + r * cos_table[j]
+            ly = sy + r * sin_table[j]
             mx = int((lx - map_origin[0]) / map_resolution)
             my = int((ly - map_origin[1]) / map_resolution)
 
