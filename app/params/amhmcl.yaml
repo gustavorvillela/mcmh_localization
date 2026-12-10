@@ -56,8 +56,8 @@ kld_z: 2.326  # upper 1% quantile of N(0,1) (99% confidence)
 kld_bin_size_xy: 0.6  # 50 cm
 kld_bin_size_theta: 0.21745  # 10 deg in radians
 #kld_delta: 0.9
-min_particles: 5
-max_particles: 1000
+#min_particles: 5
+#max_particles: 1000
 
 
 #=======================================
@@ -65,12 +65,14 @@ max_particles: 1000
 #=======================================
 
 alpha_slow: 0.015 # slow learning rate
-alpha_fast: 0.4  # fast learning rate
+alpha_fast: 0.1  # fast learning rate
 
-# Resampling rule, shared by ALL modes: Neff < N/2 only (no motion criterion).
-# 3MCL depends on this: once its MH chain keeps the set healthy, Neff stays high
-# and resampling stops on its own. Set True to also resample when the robot
-# moved update_min_d / turned update_min_a since the last resample.
+# Resampling rule (set in code, should_resample):
+# - AMCL variants (AMCL, MHAMCL, 3AMCL): resample on EVERY scan (textbook).
+# - MCL variants (MCL, MHMCL, 3MCL): only when Neff < N/2. 3MCL depends on this:
+#   once its MH chain keeps the set healthy, Neff stays high and resampling stops
+#   on its own. Set True to also resample (MCL variants only) when the robot
+#   moved update_min_d / turned update_min_a since the last resample.
 resample_on_motion: False
 update_min_d: 0.3       # meters moved since last resample
 update_min_a: 0.35236    # radians turned since last resample (pi/6)

@@ -69,13 +69,24 @@ class AMCMHLocalizer:
             self.kld_n_max = self.num_particles
             self.kld_z = rospy.get_param('kld_z', 2)
 
-        # All modes (sync_callback and the 3MCL lidar_callback): resample when
-        # Neff < N/2 OR when the robot moved update_min_d / turned update_min_a
-        # since the last resample (ROS amcl's motion criterion).
+        # MCL variants (see should_resample): resample when Neff < N/2, OR (if
+        # resample_on_motion) when the robot moved update_min_d / turned
+        # update_min_a since the last resample. AMCL variants resample every scan.
         self.resample_on_motion = rospy.get_param('resample_on_motion', True)
         self.update_min_d = rospy.get_param('update_min_d', 0.2)          # meters
         self.update_min_a = rospy.get_param('update_min_a', np.pi / 6.0)  # radians
         self.last_resample_odom = None  # odom pose at the last resample
+
+        # ALL modes: no resampling while the robot is stationary, i.e. moved
+        # less than stationary_d AND turned less than stationary_a since the
+        # last scan on which it was moving. AMCL variants also skip their
+        # w_slow/w_fast update and random injection then.
+        # (Thrun et al. 2005, Sec. 4.3.4: do not resample when the state is
+        # static; ROS amcl gates its whole update on motion likewise.)
+        self.stationary_d = rospy.get_param('stationary_d', 0.01)   # meters
+        self.stationary_a = rospy.get_param('stationary_a', 0.01)   # radians
+        self.last_update_odom = None  # odom pose at the last scan with motion
+        self.stationary = False       # computed once per scan
 
         # Adaptive modes: also inject random particles (p = 1 - w_fast/w_slow)
         # on cycles where the resampling criterion above is NOT met.
@@ -484,7 +495,11 @@ class AMCMHLocalizer:
         #print(f"[DEBUG] Meta particles after incorporating path history (before scan update): {self.meta_particles}")
         self.update_scans(msg)
 
-        if self.use_adaptive:
+        self.stationary = self.check_stationary()
+        if not self.stationary:
+            self.mark_filter_update()
+
+        if self.use_adaptive and not self.stationary:
             # AMCL recovery statistics: fit of the meta particles to the NEW scan.
             # (meta_weights are decayed sums over odom steps, not likelihoods,
             # so they would not measure the scan fit.)
@@ -501,9 +516,7 @@ class AMCMHLocalizer:
         #print(f"[DEBUG] Effective sample size (Neff): {Neff:.2f} | Threshold: {self.num_particles / 2.0:.2f}")
         self.Neff_pub.publish(Float64(Neff/self.num_particles))
 
-        do_resample = Neff < self.num_particles / 1.0 or self.last_odom is None
-        if self.resample_on_motion and self.amcl_moved_enough():
-            do_resample = True
+        do_resample = self.should_resample(Neff) or self.last_odom is None
 
         if do_resample:
             if self.use_adaptive:
@@ -511,11 +524,11 @@ class AMCMHLocalizer:
 
             else:
                 self.resample_lvr()
-        elif self.use_adaptive and self.inject_without_resample:
-            self.inject_random_particles()
 
             if self.last_odom is not None:
                 self.last_resample_odom = self.last_odom.copy()  # motion is measured from the last resample
+        elif self.use_adaptive and self.inject_without_resample and not self.stationary:
+            self.inject_random_particles()
 
         self.particles_prev = self.particles.copy()  # Update previous particles for the next iteration
         #print(f"[DEBUG] Updated particles prev")
@@ -707,6 +720,35 @@ class AMCMHLocalizer:
                 
         self.last_odom = current_odom
 
+
+    def should_resample(self, Neff):
+        """Resampling rule per family:
+        - AMCL variants (use_adaptive: AMCL, MHAMCL, 3AMCL, ...): every scan,
+          as in textbook Augmented MCL / KLD-sampling.
+        - MCL variants (MCL, MHMCL, 3MCL): only when Neff < N/2, optionally also
+          after moving update_min_d / turning update_min_a (resample_on_motion).
+        - Both: never while the robot is stationary (Thrun et al. Sec. 4.3.4)."""
+        if self.stationary:
+            return False
+        if self.use_adaptive:
+            return True
+        if Neff < self.num_particles / 2.0:
+            return True
+        return self.resample_on_motion and self.amcl_moved_enough()
+
+    def check_stationary(self):
+        """True if odometry moved < stationary_d and turned < stationary_a
+        since the last scan with motion. False before the first one."""
+        ref = self.last_update_odom
+        if ref is None or self.last_odom is None:
+            return False
+        d = np.hypot(self.last_odom[0] - ref[0], self.last_odom[1] - ref[1])
+        a = abs(normalize_angle(self.last_odom[2] - ref[2]))
+        return d < self.stationary_d and a < self.stationary_a
+
+    def mark_filter_update(self):
+        if self.last_odom is not None:
+            self.last_update_odom = self.last_odom.copy()
 
     def amcl_moved_enough(self):
         """True if odometry (self.last_odom) moved >= update_min_d or turned
@@ -1153,19 +1195,21 @@ class AMCMHLocalizer:
         self.Neff_pub.publish(Float64(Neff/self.num_particles))
 
         # 4. RESAMPLE: This is where KLD might change the size for the NEXT frame
-        do_resample = Neff < self.num_particles / 2.0
-        if self.resample_on_motion and self.amcl_moved_enough():
-            do_resample = True
+        self.stationary = self.check_stationary()
+        if not self.stationary:
+            self.mark_filter_update()
+        do_resample = self.should_resample(Neff)
 
         if self.use_adaptive:
-            # weights are exp(per-beam mean log-lik) of the current particles
-            # (also after MH, which keeps each particle's likelihood)
-            self.update_acml_weights(np.log(np.maximum(np.asarray(weights, dtype=np.float64), 1e-300)))
-            if do_resample:
-                self.resample_amcl_kld()
-                self.num_particles = len(self.particles)
-            elif self.inject_without_resample:
-                self.inject_random_particles()
+            if not self.stationary:  # robot stopped -> no AMCL update at all
+                # weights are exp(per-beam mean log-lik) of the current particles
+                # (also after MH, which keeps each particle's likelihood)
+                self.update_acml_weights(np.log(np.maximum(np.asarray(weights, dtype=np.float64), 1e-300)))
+                if do_resample:
+                    self.resample_amcl_kld()
+                    self.num_particles = len(self.particles)
+                elif self.inject_without_resample:
+                    self.inject_random_particles()
         else:
             if do_resample:
                 self.resample_lvr()
